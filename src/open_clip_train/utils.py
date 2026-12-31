@@ -1,5 +1,6 @@
 """Utilities shared by the task and legacy trainers."""
 import random
+from contextlib import contextmanager, nullcontext
 
 import numpy as np
 import torch
@@ -42,6 +43,28 @@ def postprocess_clip_output(model_out):
         "text_features": model_out[1],
         "logit_scale": model_out[2]
     }
+
+
+def get_accum_cache_context(model):
+    """Use batch statistics on the cache pass, updating running statistics only on replay."""
+    norms = [
+        m for m in model.modules()
+        if isinstance(m, torch.nn.modules.batchnorm._BatchNorm) and m.training and m.track_running_stats
+    ]
+    if not norms:
+        return nullcontext
+
+    @contextmanager
+    def without_updates():
+        try:
+            for norm in norms:
+                norm.track_running_stats = False
+            yield
+        finally:
+            for norm in norms:
+                norm.track_running_stats = True
+
+    return without_updates
 
 
 def pop_accum_scalars(model_out, is_last_step):

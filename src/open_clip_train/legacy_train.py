@@ -19,8 +19,8 @@ from open_clip_train.metrics import get_clip_metrics
 from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
-    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
-    reduce_losses_for_logging,
+    AverageMeter, backward, get_accum_cache_context, pop_accum_scalars,
+    postprocess_clip_output as postprocess_clip_output, reduce_losses_for_logging,
 )
 
 
@@ -55,6 +55,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
 
     if args.accum_freq > 1:
         accum_images, accum_texts, accum_features = [], [], {}
+        cache_context = get_accum_cache_context(model)
 
     console_every = args.log_every_n_steps
     metric_every = getattr(args, "log_metric_every_n_steps", console_every)
@@ -93,7 +94,7 @@ def train_one_epoch(model, data, loss, epoch, optimizer, scaler, scheduler, dist
             backward(total_loss, scaler)
         else:
             # First, cache the features without any gradient tracking.
-            with torch.no_grad():
+            with torch.no_grad(), cache_context():
                 with autocast():
                     model_out = model(images, texts)
                     model_out = _coca_apply_ar_shift(model_out, texts)

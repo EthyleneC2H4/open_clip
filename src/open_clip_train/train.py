@@ -31,8 +31,8 @@ from open_clip_train.scheduler import get_learning_rate
 from open_clip_train.zero_shot import zero_shot_eval
 from open_clip_train.precision import get_autocast
 from open_clip_train.utils import (
-    AverageMeter, backward, pop_accum_scalars, postprocess_clip_output as postprocess_clip_output,
-    reduce_losses_for_logging, torch_compile_kwargs,
+    AverageMeter, backward, get_accum_cache_context, pop_accum_scalars,
+    postprocess_clip_output as postprocess_clip_output, reduce_losses_for_logging, torch_compile_kwargs,
 )
 
 _logger = logging.getLogger(__name__)
@@ -178,7 +178,9 @@ def _finish_eager_train_step(task, optimizer, scaler, args):
     task.clamp_logit_scale()
 
 
-def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, args, loss_scale_fn=None):
+def _train_step_eager(
+        task, batch, accum_state, optimizer, scaler, autocast, args, loss_scale_fn=None, cache_context=None,
+):
     if args.accum_freq == 1:
         optimizer.zero_grad()
         with autocast():
@@ -196,7 +198,9 @@ def _train_step_eager(task, batch, accum_state, optimizer, scaler, autocast, arg
     accum_batches, accum_features = accum_state
 
     # First, cache the features without any gradient tracking.
-    with torch.no_grad():
+    if cache_context is None:
+        cache_context = get_accum_cache_context(task.trainable_module)
+    with torch.no_grad(), cache_context():
         with autocast():
             model_out = task.trainable_module(**task.model_inputs(batch))
 
@@ -340,6 +344,8 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
     sample_digits = math.ceil(math.log(dataloader.num_samples + 1, 10))
 
     accum_state = ([], {}) if args.accum_freq > 1 else None
+    # Find tracked BatchNorm layers once per epoch, including for large models with none.
+    cache_context = get_accum_cache_context(task.trainable_module) if args.accum_freq > 1 else None
 
     losses_m = {}
     batch_time_m = AverageMeter()
@@ -378,6 +384,7 @@ def train_one_epoch(state: TrainState, data, args, tb_writer=None):
                 autocast,
                 args,
                 loss_scale_fn=loss_scale_fn,
+                cache_context=cache_context,
             )
             if result is None:
                 continue

@@ -50,6 +50,51 @@ def _grads(model):
     return {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_accumulation_updates_batchnorm_once_per_microbatch(legacy):
+    from copy import deepcopy
+
+    from open_clip_train import legacy_train, train
+    from util_test import create_tiny_model
+
+    torch.manual_seed(1)
+    model = create_tiny_model(vision_layers=(1, 1, 1, 1))
+    task = CLIPTask(model, verbose=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.0)
+
+    class Loader(list):
+        num_batches = 2
+        num_samples = 4
+
+    batches = Loader(
+        {"image": torch.randn(2, 3, 32, 32) + i, "text": torch.randint(1, 60, (2, 8))}
+        for i in range(2)
+    )
+    bn = model.visual.bn1
+    reference = deepcopy(bn)
+    with torch.no_grad():
+        for batch in batches:
+            reference(model.visual.conv1(batch["image"]))
+
+    data = {"train": types.SimpleNamespace(dataloader=batches, set_epoch=lambda epoch: None)}
+    args = types.SimpleNamespace(
+        device="cpu", precision="fp32", distill=False, accum_freq=2, skip_scheduler=True,
+        grad_clip_norm=None, rank=0, world_size=1, batch_size=2, log_every_n_steps=0, wandb=False,
+    )
+    outputs = []
+    with bn.register_forward_hook(lambda module, inputs, output: outputs.append(output.detach().clone())):
+        if legacy:
+            legacy_train.train_one_epoch(model, data, task.loss, 0, optimizer, None, None, None, args)
+        else:
+            train.train_one_epoch(train.TrainState(task=task, optimizer=optimizer), data, args)
+
+    # The cache pass must still use the microbatch statistics, just like replay.
+    torch.testing.assert_close(outputs[:len(batches)], outputs[len(batches):])
+    assert bn.num_batches_tracked.item() == len(batches)
+    torch.testing.assert_close(bn.running_mean, reference.running_mean)
+    torch.testing.assert_close(bn.running_var, reference.running_var)
+
+
 def test_grad_accum_matches_full_batch():
     task, model = _tiny_task()
     # lr=0 optimizer: _train_step_eager steps internally; keep params fixed so grads are comparable
